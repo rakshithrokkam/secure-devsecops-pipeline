@@ -1,0 +1,28 @@
+rules:
+  - id: flask-hardcoded-secret
+    languages: [python]
+    severity: ERROR
+    message: A Flask secret must come from a managed environment variable or secret store.
+    metadata:
+      category: security
+      cwe: "CWE-798: Use of Hard-coded Credentials"
+      owasp: "A02:2021 - Cryptographic Failures"
+      severity: HIGH
+    patterns:
+      - pattern: $APP.config["SECRET_KEY"] = "..."
+  - id: sqlite-string-concatenation
+    languages: [python]
+    severity: ERROR
+    message: Do not concatenate request-derived input into SQL; use query parameters.
+    metadata:
+      category: security
+      cwe: "CWE-89: SQL Injection"
+      owasp: "A03:2021 - Injection"
+      severity: HIGH
+    patterns:
+      - pattern-inside: |
+          $Q = request.$METHOD(...)
+          ...
+      - pattern-either:
+          - pattern: $SQL = "..." + $Q + "..."
+          - pattern: $SQL = f"...{$Q}..."

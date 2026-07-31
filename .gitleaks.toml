@@ -1,0 +1,3 @@
+# Gitleaks' default rules scan for real credentials. No allow-list is added:
+# this is intentionally strict for a portfolio security pipeline.
+title = "Secure DevSecOps Pipeline Gitleaks configuration"

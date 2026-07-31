@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+instance/
+*.db
+zap-report.html
+image.tar
+
+# Never commit the GitHub Actions deployment credentials described in README.
+.env

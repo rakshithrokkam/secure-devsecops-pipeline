@@ -1,0 +1,221 @@
+name: Secure CI/CD Pipeline
+
+# Run the same gates for pull requests and for changes merged to main.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# Minimum permissions: this workflow does not push images or modify the repository.
+permissions:
+  contents: read
+
+env:
+  IMAGE_NAME: secure-flask-app
+  IMAGE_TAG: ${{ github.sha }} # Immutable tag: every commit produces a distinct image.
+
+jobs:
+  lint-and-test:
+    name: 1. Lint and unit tests
+    runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.tests.outcome }} # "failure" is consumed by the final quality gate.
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Full history is also useful if this checkout is reused for auditing.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install application and test dependencies
+        run: python -m pip install -r requirements.txt pytest ruff
+      - name: Lint with Ruff and run pytest
+        id: tests
+        continue-on-error: true # Keep scanning so one run shows every finding; gate fails at the end.
+        run: |
+          ruff check app tests
+          pytest -q
+
+  sast:
+    name: 2. SAST with Semgrep
+    needs: lint-and-test # `needs` enforces the requested stage ordering.
+    runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.semgrep.outcome }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan Python source for High policy violations
+        id: semgrep
+        continue-on-error: true
+        # .semgrep.yml marks the intentionally unsafe patterns as ERROR/HIGH.
+        run: docker run --rm -v "$PWD:/src" returntocorp/semgrep:1.91.0 semgrep scan --config /src/.semgrep.yml --error /src/app
+
+  secrets:
+    name: 3. Secrets scan with Gitleaks
+    needs: sast
+    runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.gitleaks.outcome }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Required: Gitleaks must inspect every reachable commit, not just HEAD.
+      - name: Detect credentials in full Git history
+        id: gitleaks
+        continue-on-error: true
+        # Any verified secret is a release blocker; Gitleaks has no CVSS severity model.
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  dependency-scan:
+    name: 4. Dependency scan with pip-audit
+    needs: secrets
+    runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.audit.outcome }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Audit Python packages against public vulnerability advisories
+        id: audit
+        continue-on-error: true
+        # pip-audit does not expose reliable CVSS filtering for all sources, so this stricter
+        # policy fails on every known dependency CVE rather than letting High/Critical through.
+        run: |
+          python -m pip install --upgrade pip pip-audit
+          pip-audit -r requirements.txt
+
+  docker-build:
+    name: 5. Build Docker image
+    needs: dependency-scan
+    runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.build.outcome }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build immutable application image
+        id: build
+        continue-on-error: true
+        run: |
+          docker build --tag "$IMAGE_NAME:$IMAGE_TAG" .
+          docker save "$IMAGE_NAME:$IMAGE_TAG" --output image.tar
+      - name: Preserve image for Trivy and the deployment job
+        if: always() && hashFiles('image.tar') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: application-image
+          path: image.tar
+          retention-days: 1
+
+  image-scan:
+    name: 6. Container scan with Trivy
+    needs: docker-build
+    runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.trivy.outcome }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: application-image
+      - name: Load the image produced by the build stage
+        run: docker load --input image.tar
+      - name: Fail on High or Critical OS/package vulnerabilities
+        id: trivy
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
+          format: table
+          exit-code: "1" # A non-zero result is recorded for the final quality gate.
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+          vuln-type: os,library
+
+  dast:
+    name: 7. DAST with OWASP ZAP
+    needs: image-scan
+    runs-on: ubuntu-latest
+    outputs:
+      result: ${{ steps.zap.outcome }}
+    steps:
+      - uses: actions/checkout@v4 # Supplies .zap/rules.tsv to the scanner.
+      - uses: actions/download-artifact@v4
+        with:
+          name: application-image
+      - name: Start the exact image that will be deployed
+        run: |
+          docker load --input image.tar
+          docker run --detach --name secure-flask-app --publish 8000:8000 "$IMAGE_NAME:$IMAGE_TAG"
+          for attempt in {1..20}; do curl --fail http://127.0.0.1:8000/health && exit 0; sleep 2; done; exit 1
+      - name: Run active DAST scan and fail configured High-risk rules
+        id: zap
+        continue-on-error: true
+        # Active scanning can test SQLi/XSS; a baseline scan alone is passive/header-focused.
+        run: |
+          docker run --rm --network host --volume "$PWD/.zap:/zap/wrk/:rw" \
+            ghcr.io/zaproxy/zaproxy:stable zap-full-scan.py \
+            -t http://127.0.0.1:8000 -m 1 -r zap-report.html -c rules.tsv
+      - name: Upload DAST report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zap-report
+          path: .zap/zap-report.html
+          if-no-files-found: warn
+      - name: Stop test container
+        if: always()
+        run: docker rm --force secure-flask-app || true
+
+  quality-gate:
+    name: 8. Enforce quality gate
+    needs: [lint-and-test, sast, secrets, dependency-scan, docker-build, image-scan, dast]
+    if: always() # It must evaluate all findings, including stages that intentionally continued.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Block release when any gate reports failure
+        env:
+          TESTS: ${{ needs.lint-and-test.outputs.result }}
+          SAST: ${{ needs.sast.outputs.result }}
+          SECRETS: ${{ needs.secrets.outputs.result }}
+          DEPENDENCIES: ${{ needs.dependency-scan.outputs.result }}
+          BUILD: ${{ needs.docker-build.outputs.result }}
+          IMAGE: ${{ needs.image-scan.outputs.result }}
+          DAST: ${{ needs.dast.outputs.result }}
+        run: |
+          echo "tests=$TESTS sast=$SAST secrets=$SECRETS dependencies=$DEPENDENCIES build=$BUILD image=$IMAGE dast=$DAST"
+          test "$TESTS" = success && test "$SAST" = success && test "$SECRETS" = success && \
+          test "$DEPENDENCIES" = success && test "$BUILD" = success && test "$IMAGE" = success && test "$DAST" = success
+
+  deploy-ec2:
+    name: 9. Deploy to EC2 over SSH
+    needs: [quality-gate, docker-build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.quality-gate.result == 'success'
+    runs-on: ubuntu-latest
+    environment: production # Optional GitHub Environment approvals can protect this deployment.
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: application-image
+      - name: Copy image archive to EC2
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          source: image.tar
+          target: /tmp
+      - name: Load and run the approved image on EC2
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            docker load --input /tmp/image.tar
+            docker rm --force secure-flask-app || true
+            docker run --detach --restart unless-stopped --name secure-flask-app --publish 80:8000 secure-flask-app:${{ github.sha }}
+            rm -f /tmp/image.tar

@@ -1,0 +1,9 @@
+<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8"><title>Search</title></head>
+  <body>
+    <h1>User search</h1>
+    <form method="get"><input name="q" value="{{ query }}"><button>Search</button></form>
+    <ul>{% for user in users %}<li>{{ user['username'] }}</li>{% else %}<li>No users found</li>{% endfor %}</ul>
+  </body>
+</html>
